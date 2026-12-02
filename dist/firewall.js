@@ -288,14 +288,39 @@ function ruleRow(sec, r, i) {
 }
 
 function anySpan() { return h("span.efz-any", null, "any"); }
+// A field may hold more than one object/CIDR ("@a, @b" or "{ @a, @b }").
+// Split it so every object gets its own tag instead of one plain-text cell.
+function fieldParts(v) {
+    return String(v).trim().replace(/^\{\s*/, "").replace(/\s*\}$/, "")
+        .split(",").map((s) => s.trim()).filter(Boolean);
+}
+// Objects become tags (they already have a CSS margin); plain values need an
+// explicit ", " or they end up glued together ("22, 80" → "2280").
+function taggedParts(parts, objects) {
+    const kids = [];
+    let prevObj = false;
+    for (const part of parts) {
+        const name = part.charAt(0) === "@" ? part.slice(1) : part;
+        const isObj = objects.some((o) => o.name === name);
+        if (kids.length && !(prevObj && isObj)) kids.push(", ");
+        kids.push(isObj ? h("span.efz-tag", null, "@" + name) : part);
+        prevObj = isObj;
+    }
+    return kids;
+}
 function objOrText(v) {
     if (!v || String(v).trim() === "" || String(v).toLowerCase() === "any") return h("td.efz-mono", null, [anySpan()]);
-    const isObj = state.policy.objects.networks.some((n) => n.name === String(v).trim());
-    return h("td.efz-mono", null, isObj ? [h("span.efz-tag", null, "@" + v)] : String(v));
+    return h("td.efz-mono", null, taggedParts(fieldParts(v), state.policy.objects.networks));
 }
 function objOrPortText(v) {
-    const isObj = state.policy.objects.ports.some((p) => p.name === String(v).trim());
-    return isObj ? h("span.efz-tag", null, "@" + v) : document.createTextNode(String(v));
+    const parts = fieldParts(v);
+    if (parts.length === 1) {
+        const name = parts[0].charAt(0) === "@" ? parts[0].slice(1) : parts[0];
+        return state.policy.objects.ports.some((p) => p.name === name)
+            ? h("span.efz-tag", null, "@" + name)
+            : document.createTextNode(parts[0]);
+    }
+    return taggedParts(parts, state.policy.objects.ports);
 }
 
 // ── Rule drawer (add / edit) ─────────────────────────────────────────────────
