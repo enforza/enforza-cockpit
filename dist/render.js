@@ -44,26 +44,62 @@
         return s; // bare address
     }
 
+    // nft's own set syntax ("{ 10.0.0.0/8, 192.168.0.0/16 }") is accepted in a
+    // field just like a plain comma list. Without this, the braces stay glued
+    // to the first/last CIDR, nft takes the malformed value for a hostname and
+    // fails with "Could not resolve hostname: Name or service not known".
+    function cleanList(field) {
+        return String(field).trim().replace(/^\{\s*/, "").replace(/\s*\}$/, "").trim();
+    }
+
     // Split a comma list; "any"/""/"0.0.0.0/0"/"::/0" mean "no constraint".
     function isAnyAddr(field) {
         if (field == null) return true;
-        const s = String(field).trim().toLowerCase();
+        const s = cleanList(field).toLowerCase();
         return s === "" || s === "any" || s === "0.0.0.0/0" || s === "::/0";
     }
 
-    // Build the nft right-value for a src/dst field. Object ref (@name) passes
-    // through; a single literal → its value; a comma list → an anonymous set.
-    function addrRight(field, objectNames) {
-        const raw = String(field).trim();
-        if (objectNames && objectNames.has(raw)) return "@" + raw;
-        const parts = raw.split(",").map((x) => x.trim()).filter(Boolean);
-        if (parts.length === 1) return addrValue(parts[0]);
-        return { set: parts.map(addrValue) };
+    // An object reference may be written "name" or "@name"; normalise both.
+    function objKey(part) {
+        const s = String(part).trim();
+        return s.charAt(0) === "@" ? s.slice(1) : s;
+    }
+    function listParts(field) {
+        return cleanList(field).split(",").map((x) => x.trim()).filter(Boolean);
     }
 
-    // Address family a literal field needs; drives ip vs ip6 payload + set type.
-    function addrProto(field) {
-        return isV6(String(field)) ? "ip6" : "ip";
+    // Resolve a src/dst field into its address expressions. A referenced
+    // network object contributes all of its CIDRs — an object name is NOT an
+    // address literal, and putting "@name" in a set makes nft try to resolve
+    // it as a hostname ("Could not resolve hostname"). Multiple objects in one
+    // field therefore become ONE anonymous set of their CIDRs.
+    function resolveAddr(field, objIndex) {
+        const vals = [];
+        for (const part of listParts(field)) {
+            const cidrs = objIndex.netCidrs.get(objKey(part));
+            if (cidrs) for (const c of cidrs) vals.push(addrValue(c));
+            else vals.push(addrValue(part));
+        }
+        return vals;
+    }
+
+    // Build the nft right-value for a src/dst field. A lone object still uses
+    // its named set (@name); anything else (list of literals, one or more
+    // objects, or a mix) becomes one anonymous set of address literals.
+    function addrRight(field, objIndex) {
+        const parts = listParts(field);
+        if (parts.length === 1 && objIndex.networks.has(objKey(parts[0]))) return "@" + objKey(parts[0]);
+        const vals = resolveAddr(field, objIndex);
+        return vals.length === 1 ? vals[0] : { set: vals };
+    }
+
+    // Address family a field needs; resolved from the first address/object so
+    // "@v6network" gets ip6 rather than the default ip.
+    function addrProto(field, objIndex) {
+        const v = resolveAddr(field, objIndex)[0];
+        if (v && v.prefix) return isV6(v.prefix.addr) ? "ip6" : "ip";
+        if (v && v.range) return isV6(v.range[0]) ? "ip6" : "ip";
+        return isV6(String(v || "")) ? "ip6" : "ip";
     }
 
     // Port token → int | {range:[a,b]}.
@@ -75,12 +111,16 @@
         }
         return parseInt(s, 10);
     }
-    function portRight(field, objectNames) {
-        const raw = String(field).trim();
-        if (objectNames && objectNames.has(raw)) return "@" + raw;
-        const parts = raw.split(",").map((x) => x.trim()).filter(Boolean);
-        if (parts.length === 1) return portValue(parts[0]);
-        return { set: parts.map(portValue) };
+    function portRight(field, objIndex) {
+        const parts = listParts(field);
+        if (parts.length === 1 && objIndex.ports.has(objKey(parts[0]))) return "@" + objKey(parts[0]);
+        const vals = [];
+        for (const part of parts) {
+            const ports = objIndex.portValues.get(objKey(part));
+            if (ports) for (const p of ports) vals.push(portValue(p));
+            else vals.push(portValue(part));
+        }
+        return vals.length === 1 ? vals[0] : { set: vals };
     }
 
     function match(op, left, right) { return { match: { op: op || "==", left, right } }; }
@@ -91,33 +131,29 @@
     // the flow its filter rule accepts.
     function matchExprs(rule, objIndex) {
         const expr = [];
-        const netNames = objIndex.networks;
-        const portNames = objIndex.ports;
 
         if (!isAnyAddr(rule.src)) {
-            const proto = netNames.has(String(rule.src).trim()) ? objIndex.netFamily.get(String(rule.src).trim()) : addrProto(rule.src);
-            expr.push(match("==", { payload: { protocol: proto, field: "saddr" } }, addrRight(rule.src, netNames)));
+            expr.push(match("==", { payload: { protocol: addrProto(rule.src, objIndex), field: "saddr" } }, addrRight(rule.src, objIndex)));
         }
         if (!isAnyAddr(rule.dst)) {
-            const proto = netNames.has(String(rule.dst).trim()) ? objIndex.netFamily.get(String(rule.dst).trim()) : addrProto(rule.dst);
-            expr.push(match("==", { payload: { protocol: proto, field: "daddr" } }, addrRight(rule.dst, netNames)));
+            expr.push(match("==", { payload: { protocol: addrProto(rule.dst, objIndex), field: "daddr" } }, addrRight(rule.dst, objIndex)));
         }
 
         const proto = rule.protocol && rule.protocol !== "any" ? rule.protocol : null;
         const hasPort = rule.port != null && String(rule.port).trim() !== "";
         if (proto === "tcp" || proto === "udp") {
-            if (hasPort) expr.push(match("==", { payload: { protocol: proto, field: "dport" } }, portRight(rule.port, portNames)));
+            if (hasPort) expr.push(match("==", { payload: { protocol: proto, field: "dport" } }, portRight(rule.port, objIndex)));
             else expr.push(match("==", { meta: { key: "l4proto" } }, proto));
         } else if (proto === "icmp" || proto === "icmpv6") {
             expr.push(match("==", { meta: { key: "l4proto" } }, proto));
         } else if (hasPort) {
             // Port given without a protocol — default to tcp so the match is valid.
-            expr.push(match("==", { payload: { protocol: "tcp", field: "dport" } }, portRight(rule.port, portNames)));
+            expr.push(match("==", { payload: { protocol: "tcp", field: "dport" } }, portRight(rule.port, objIndex)));
         }
 
         // ct state (Flow). "established,related" → set.
         if (rule.state && String(rule.state).trim() !== "") {
-            const states = String(rule.state).split(",").map((s) => s.trim()).filter(Boolean);
+            const states = cleanList(rule.state).split(",").map((s) => s.trim()).filter(Boolean);
             expr.push(match("in", { ct: { key: "state" } }, states.length === 1 ? states[0] : { set: states }));
         }
         return expr;
@@ -205,13 +241,19 @@
         const networks = new Set();
         const ports = new Set();
         const netFamily = new Map();
+        const netCidrs = new Map();   // object name → its CIDR literals
+        const portValues = new Map(); // object name → its port literals
         for (const n of (objects && objects.networks) || []) {
             networks.add(n.name);
+            netCidrs.set(n.name, n.cidrs || []);
             const anyV6 = (n.cidrs || []).some((c) => isV6(c));
             netFamily.set(n.name, anyV6 ? "ip6" : "ip");
         }
-        for (const p of (objects && objects.ports) || []) ports.add(p.name);
-        return { networks, ports, netFamily };
+        for (const p of (objects && objects.ports) || []) {
+            ports.add(p.name);
+            portValues.set(p.name, p.ports || []);
+        }
+        return { networks, ports, netFamily, netCidrs, portValues };
     }
 
     // ── Full policy → JSON command document ──────────────────────────────────

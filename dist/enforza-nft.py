@@ -73,6 +73,28 @@ def nft():
     return n
 
 
+def dry_run(doc, n=None):
+    """Validate `doc` against the schema and dry-run it against the kernel.
+
+    Returns (ok, error). python3-nftables exposes libnftables' dry-run flag on
+    some builds but not others (the distro package has no set_dry_run()), so
+    fall back to `nft -j -c -f -`, which checks the exact same JSON document
+    without changing the live ruleset.
+    """
+    if n is not None:
+        try:
+            n.json_validate(doc)
+        except Exception as e:  # schema error — never reached the kernel
+            return False, "schema: %s" % e
+        if hasattr(n, "set_dry_run"):
+            n.set_dry_run(True)
+            rc, _o, err = n.json_cmd(doc)
+            return rc == 0, (err or "").strip() or None
+    r = subprocess.run(["nft", "-j", "-c", "-f", "-"], input=json.dumps(doc),
+                       capture_output=True, text=True)
+    return r.returncode == 0, (r.stderr or "").strip() or None
+
+
 # ── policy persistence ───────────────────────────────────────────────────────
 def cmd_load():
     try:
@@ -101,15 +123,8 @@ def cmd_validate():
     if doc is None:
         out({"ok": False, "error": "no nft json doc on stdin"})
         return
-    n = nft()
-    n.set_dry_run(True)
-    try:
-        n.json_validate(doc)
-    except Exception as e:  # schema error — never reached the kernel
-        out({"ok": False, "error": "schema: %s" % e})
-        return
-    rc, _o, err = n.json_cmd(doc)
-    out({"ok": rc == 0, "error": (err or "").strip() or None})
+    ok, err = dry_run(doc, nft())
+    out({"ok": ok, "error": err})
 
 
 # ── apply + confirm-or-revert ────────────────────────────────────────────────
@@ -150,16 +165,9 @@ def cmd_apply():
         return
 
     # Validate first so a broken render fails BEFORE we snapshot/apply anything.
-    n = nft()
-    n.set_dry_run(True)
-    try:
-        n.json_validate(doc)
-    except Exception as e:
-        out({"ok": False, "error": "schema: %s" % e})
-        return
-    rc, _o, err = n.json_cmd(doc)
-    if rc != 0:
-        out({"ok": False, "error": (err or "").strip() or "dry-run rejected"})
+    ok, err = dry_run(doc, nft())
+    if not ok:
+        out({"ok": False, "error": err or "dry-run rejected"})
         return
 
     # Snapshot, then apply for real.
